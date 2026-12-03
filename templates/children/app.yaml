@@ -139,7 +139,9 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: !Sub 'onward-${Environment}-photos-app-task'
-      Description: Lets the app upload photos to one bucket folder and read the database secret. Viewers read photos through CloudFront.
+      # Description must stay the same: changing a managed policy's description makes
+      # CloudFormation replace the policy, which fails because the name is fixed.
+      Description: Lets the app upload and read photos in the photos folder of one bucket.
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -310,7 +312,8 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: !Sub 'onward-${Environment}-photos-app-pipeline'
-      Description: Lets the pipeline read the app repository, use its artifact bucket, run the build and release with CodeDeploy.
+      # Description must stay the same (see TaskPolicy).
+      Description: Lets the pipeline read the app repository, use its artifact bucket and run the build.
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
