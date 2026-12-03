@@ -30,6 +30,10 @@ Parameters:
     Type: String
     Default: GLACIER_IR
     AllowedValues: [STANDARD, STANDARD_IA, GLACIER_IR]
+  PriceClass:
+    Type: String
+    Default: PriceClass_200
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
@@ -69,6 +73,13 @@ Resources:
         AppPort: !Ref AppPort
         DbPort: !Ref DbPort
 
+  SigningStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://onward-${Environment}-cfn-templates-${AWS::AccountId}.s3.${AWS::Region}.amazonaws.com/children/signing.yaml'
+      Parameters:
+        Environment: !Ref Environment
+
   StorageStack:
     Type: AWS::CloudFormation::Stack
     Properties:
@@ -78,6 +89,8 @@ Resources:
         NoncurrentVersionDays: !Ref NoncurrentVersionDays
         ReplicaRegion: !Ref ReplicaRegion
         ReplicaStorageClass: !Ref ReplicaStorageClass
+        KeyGroupId: !GetAtt SigningStack.Outputs.KeyGroupId
+        PriceClass: !Ref PriceClass
 
   DatabaseStack:
     Type: AWS::CloudFormation::Stack
@@ -101,6 +114,7 @@ Resources:
         Environment: !Ref Environment
         PhotoBucketArn: !GetAtt StorageStack.Outputs.PhotoBucketArn
         DbSecretArn: !GetAtt DatabaseStack.Outputs.DbSecretArn
+        SigningKeySecretArn: !GetAtt SigningStack.Outputs.SigningKeySecretArn
         GitHubConnectionArn: !Ref GitHubConnectionArn
         AppRepository: !Ref AppRepository
         AppBranch: !Ref AppBranch
@@ -145,6 +159,9 @@ Outputs:
     Value: !GetAtt NetworkStack.Outputs.AppSubnetIds
   PhotoBucketName:
     Value: !GetAtt StorageStack.Outputs.PhotoBucketName
+  PhotoCdnDomain:
+    Description: CloudFront domain that serves the photos (signed links only).
+    Value: !GetAtt StorageStack.Outputs.DistributionDomainName
   DbEndpoint:
     Value: !GetAtt DatabaseStack.Outputs.DbEndpoint
   EcrRepositoryUri:

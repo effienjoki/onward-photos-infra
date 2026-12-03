@@ -1,0 +1,25 @@
+name: Lint templates
+
+# Checks every CloudFormation template on each pull request, before it can reach main.
+# This covers root.yaml, bootstrap.yaml and replica-bucket.yaml too, which Git sync
+# deploys straight from main without going through the upload workflow.
+on:
+  pull_request:
+    paths:
+      - 'templates/**'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install cfn-lint
+        run: pip install 'cfn-lint>=1,<2'
+
+      - name: Check templates for errors
+        run: cfn-lint --non-zero-exit-code error 'templates/**/*.yaml'

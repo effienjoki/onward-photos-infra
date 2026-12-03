@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Onward Logistics delivery photos. Application layer, part 1: container registry,
-  application roles and logs, and the pipeline that builds the container image.
+  application roles and logs, and the pipeline that builds the container image
+  and releases it with CodeDeploy blue/green.
 
 Parameters:
   Environment:
@@ -13,6 +14,9 @@ Parameters:
   DbSecretArn:
     Type: String
     Description: ARN of the RDS-managed database secret, from the database child.
+  SigningKeySecretArn:
+    Type: String
+    Description: ARN of the secret holding the CloudFront signing key, from the signing child.
   GitHubConnectionArn:
     Type: String
     Description: CodeConnections connection used to read the app repository.
@@ -46,14 +50,30 @@ Resources:
             "rules": [
               {
                 "rulePriority": 1,
-                "description": "Keep only the 20 most recent images",
+                "description": "Expire untagged images",
                 "selection": {
-                  "tagStatus": "any",
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": 7
+                },
+                "action": { 
+                  "type": "expire" 
+                }
+              },
+            {
+                "rulePriority": 2,
+                "description": "Keep the 20 most recent tagged images",
+                "selection": {
+                  "tagStatus": "tagged",
+                  "tagPatternList": ["*"],
                   "countType": "imageCountMoreThan",
                   "countNumber": 20
                 },
-                "action": { "type": "expire" }
-              }
+                "action": { 
+                  "type": "expire" 
+                }
+            }
             ]
           }
 
@@ -89,6 +109,10 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Ref DbSecretArn
+          - Sid: ReadSigningKey
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref SigningKeySecretArn
 
   TaskExecutionRole:
     Type: AWS::IAM::Role
@@ -115,22 +139,24 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: !Sub 'onward-${Environment}-photos-app-task'
-      Description: Lets the app upload and read photos in the photos folder of one bucket.
+      Description: Lets the app upload photos to one bucket folder and read the database secret. Viewers read photos through CloudFront.
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Sid: PhotosFolderOnly
+          - Sid: UploadToPhotosFolderOnly
             Effect: Allow
-            Action:
-              - s3:PutObject
-              - s3:GetObject
+            Action: s3:PutObject
             Resource: !Sub '${PhotoBucketArn}/photos/*'
+          - Sid: ReadDatabaseSecretWhenConnecting
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref DbSecretArn
 
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub 'onward-${Environment}-photos-app-task'
-      Description: Used by the photos app's code to work with the photo bucket.
+      Description: Used by the photos app's code to upload to the photo bucket.
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -271,6 +297,8 @@ Resources:
             Value: !GetAtt TaskExecutionRole.Arn
           - Name: DB_SECRET_ARN
             Value: !Ref DbSecretArn
+          - Name: SIGNING_KEY_SECRET_ARN
+            Value: !Ref SigningKeySecretArn
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -282,7 +310,7 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: !Sub 'onward-${Environment}-photos-app-pipeline'
-      Description: Lets the pipeline read the app repository, use its artifact bucket and run the build.
+      Description: Lets the pipeline read the app repository, use its artifact bucket, run the build and release with CodeDeploy.
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -311,6 +339,38 @@ Resources:
               - codebuild:StartBuild
               - codebuild:BatchGetBuilds
             Resource: !GetAtt BuildProject.Arn
+          - Sid: StartBlueGreenDeployment
+            Effect: Allow
+            Action:
+              - codedeploy:CreateDeployment
+              - codedeploy:GetDeployment
+            Resource: !Sub 'arn:aws:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:onward-${Environment}-photos-app/onward-${Environment}-photos-app-dg'
+          - Sid: RegisterAppRevision
+            Effect: Allow
+            Action:
+              - codedeploy:GetApplication
+              - codedeploy:GetApplicationRevision
+              - codedeploy:RegisterApplicationRevision
+            Resource: !Sub 'arn:aws:codedeploy:${AWS::Region}:${AWS::AccountId}:application:onward-${Environment}-photos-app'
+          - Sid: ReadDeploymentConfig
+            Effect: Allow
+            Action: codedeploy:GetDeploymentConfig
+            Resource: !Sub 'arn:aws:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentconfig:*'
+          - Sid: RegisterTaskDefinition
+            Effect: Allow
+            Action:
+              - ecs:RegisterTaskDefinition
+              - ecs:DescribeTaskDefinition
+            Resource: '*'
+          - Sid: PassAppRolesToEcs
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !GetAtt TaskRole.Arn
+              - !GetAtt TaskExecutionRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: ecs-tasks.amazonaws.com
 
   PipelineRole:
     Type: AWS::IAM::Role
@@ -370,6 +430,25 @@ Resources:
               InputArtifacts:
                 - Name: SourceOutput
               OutputArtifacts:
+                - Name: BuildOutput
+        - Name: Deploy
+          Actions:
+            - Name: BlueGreenDeploy
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CodeDeployToECS
+                Version: '1'
+              Configuration:
+                ApplicationName: !Sub 'onward-${Environment}-photos-app'
+                DeploymentGroupName: !Sub 'onward-${Environment}-photos-app-dg'
+                TaskDefinitionTemplateArtifact: BuildOutput
+                TaskDefinitionTemplatePath: taskdef.json
+                AppSpecTemplateArtifact: BuildOutput
+                AppSpecTemplatePath: appspec.yaml
+                Image1ArtifactName: BuildOutput
+                Image1ContainerName: IMAGE1_NAME
+              InputArtifacts:
                 - Name: BuildOutput
 
 Outputs:

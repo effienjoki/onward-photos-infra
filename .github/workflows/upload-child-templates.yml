@@ -23,10 +23,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install cfn-lint
-        run: pip install cfn-lint
+        run: pip install 'cfn-lint>=1,<2'
 
+      # Quoted so cfn-lint expands the pattern itself (recursively).
+      # Unquoted, bash would turn ** into * and skip templates/*.yaml.
       - name: Check templates for errors
-        run: cfn-lint --non-zero-exit-code error templates/**/*.yaml
+        run: cfn-lint --non-zero-exit-code error 'templates/**/*.yaml'
 
       - name: Sign in to AWS with OIDC
         uses: aws-actions/configure-aws-credentials@v4

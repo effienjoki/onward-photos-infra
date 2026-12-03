@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Onward Logistics delivery photos. Primary photo bucket in Ireland with
-  versioning and Cross-Region Replication to the replica bucket in Frankfurt.
+  versioning and Cross-Region Replication to the replica bucket in Frankfurt,
+  served only through CloudFront with signed links.
 
 Parameters:
   Environment:
@@ -22,6 +23,14 @@ Parameters:
     Default: GLACIER_IR
     AllowedValues: [STANDARD, STANDARD_IA, GLACIER_IR]
     Description: Storage class for the replica copies.
+  KeyGroupId:
+    Type: String
+    Description: CloudFront key group that signs photo links, from the signing child.
+  PriceClass:
+    Type: String
+    Default: PriceClass_200
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: Which CloudFront edge locations serve the photos.
 
 Resources:
 
@@ -136,6 +145,54 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: 'false'
+          - Sid: AllowOnlyThisCloudFrontToReadPhotos
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${PhotoBucket.Arn}/photos/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${PhotoDistribution}'
+
+  # ---------- CloudFront: fast, signed-only photo delivery ----------
+
+  PhotoOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'onward-${Environment}-photos-oac'
+        Description: Lets CloudFront sign its requests to the private photo bucket.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  PhotoDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub 'onward-${Environment}-photos'
+        Enabled: true
+        PriceClass: !Ref PriceClass
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Origins:
+          - Id: photo-bucket
+            DomainName: !GetAtt PhotoBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt PhotoOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: photo-bucket
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          # AWS managed policy "CachingOptimized": query strings are not part of the
+          # cache key, so every signed link for the same photo shares one cached copy.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          TrustedKeyGroups:
+            - !Ref KeyGroupId
 
   # ---------- Publish for other stacks ----------
 
@@ -155,7 +212,19 @@ Resources:
       Value: !GetAtt PhotoBucket.Arn
       Description: ARN of the primary delivery photo bucket.
 
+  CdnDomainParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/onward/${Environment}/cdn/domain'
+      Type: String
+      Value: !GetAtt PhotoDistribution.DomainName
+      Description: CloudFront domain the app uses in signed photo links.
+
 Outputs:
+  DistributionDomainName:
+    Value: !GetAtt PhotoDistribution.DomainName
+  DistributionId:
+    Value: !Ref PhotoDistribution
   PhotoBucketName:
     Value: !Ref PhotoBucket
   PhotoBucketArn:

@@ -1,0 +1,196 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Onward Logistics delivery photos. CloudFront signing key: a Lambda function makes an
+  RSA key pair, keeps the private key in Secrets Manager and gives the public key to
+  CloudFront, so the app can sign short-lived photo links. No key is ever stored in Git.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, test, prod]
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Resources:
+
+  # ---------- Where the private key is kept ----------
+
+  SigningKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'onward/${Environment}/cloudfront-signing-key'
+      Description: Private key the photos app uses to sign CloudFront photo links. Written by the key generator function.
+      SecretString: '{}'
+
+  # ---------- The function that makes the key pair ----------
+
+  KeyGeneratorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/onward/${Environment}/cloudfront-key-generator'
+      RetentionInDays: !Ref LogRetentionDays
+
+  KeyGeneratorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'onward-${Environment}-cloudfront-key-generator'
+      Description: Lets the key generator write its logs and save the key pair in one secret.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: WriteOwnLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !GetAtt KeyGeneratorLogGroup.Arn
+          - Sid: SaveKeyPair
+            Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+            Resource: !Ref SigningKeySecret
+
+  KeyGeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'onward-${Environment}-cloudfront-key-generator'
+      Description: Used by the Lambda function that creates the CloudFront signing key pair.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Ref KeyGeneratorPolicy
+
+  KeyGeneratorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-cloudfront-key-generator'
+      Description: Creates the RSA key pair for CloudFront signed photo links (CloudFormation custom resource).
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt KeyGeneratorRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref KeyGeneratorLogGroup
+      Code:
+        ZipFile: |
+          const crypto = require('crypto');
+          const https = require('https');
+          const {
+            SecretsManagerClient, GetSecretValueCommand, PutSecretValueCommand
+          } = require('@aws-sdk/client-secrets-manager');
+
+          const secrets = new SecretsManagerClient({});
+
+          // Tell CloudFormation whether the custom resource worked.
+          function reply(event, status, data, reason) {
+            const body = JSON.stringify({
+              Status: status,
+              Reason: reason || 'See the function logs',
+              PhysicalResourceId: event.PhysicalResourceId || `${event.LogicalResourceId}-${event.RequestId}`,
+              StackId: event.StackId,
+              RequestId: event.RequestId,
+              LogicalResourceId: event.LogicalResourceId,
+              Data: data || {}
+            });
+            const url = new URL(event.ResponseURL);
+            return new Promise((resolve, reject) => {
+              const req = https.request({
+                hostname: url.hostname,
+                path: url.pathname + url.search,
+                method: 'PUT',
+                headers: { 'Content-Type': '', 'Content-Length': Buffer.byteLength(body) }
+              }, res => { res.resume(); res.on('end', resolve); });
+              req.on('error', reject);
+              req.end(body);
+            });
+          }
+
+          // Reuse the key pair already in the secret, if there is one.
+          async function existingKeyPair(secretArn) {
+            const current = await secrets.send(new GetSecretValueCommand({ SecretId: secretArn }));
+            const value = JSON.parse(current.SecretString || '{}');
+            return value.publicKey && value.privateKey ? value : null;
+          }
+
+          exports.handler = async (event) => {
+            try {
+              if (event.RequestType === 'Delete') {
+                return await reply(event, 'SUCCESS');
+              }
+              const secretArn = event.ResourceProperties.SecretArn;
+              let keyPair = event.RequestType === 'Update' ? await existingKeyPair(secretArn) : null;
+              if (!keyPair) {
+                keyPair = crypto.generateKeyPairSync('rsa', {
+                  modulusLength: 2048,
+                  publicKeyEncoding: { type: 'spki', format: 'pem' },
+                  privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+                });
+                await secrets.send(new PutSecretValueCommand({
+                  SecretId: secretArn,
+                  SecretString: JSON.stringify({ publicKey: keyPair.publicKey, privateKey: keyPair.privateKey })
+                }));
+              }
+              await reply(event, 'SUCCESS', { PublicKeyPem: keyPair.publicKey });
+            } catch (err) {
+              console.error(err);
+              await reply(event, 'FAILED', {}, String(err.message || err).slice(0, 200));
+            }
+          };
+
+  # ---------- Run the function once, while the stack is being created ----------
+
+  SigningKeyPair:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt KeyGeneratorFunction.Arn
+      ServiceTimeout: 120
+      SecretArn: !Ref SigningKeySecret
+
+  # ---------- Give the public key to CloudFront ----------
+
+  SigningPublicKey:
+    Type: AWS::CloudFront::PublicKey
+    Properties:
+      PublicKeyConfig:
+        Name: !Sub 'onward-${Environment}-photos-signing-key'
+        CallerReference: !Sub 'onward-${Environment}-photos-signing-key'
+        Comment: Checks the signature on photo links made by the photos app.
+        EncodedKey: !GetAtt SigningKeyPair.PublicKeyPem
+
+  SigningKeyGroup:
+    Type: AWS::CloudFront::KeyGroup
+    Properties:
+      KeyGroupConfig:
+        Name: !Sub 'onward-${Environment}-photos-key-group'
+        Comment: Keys CloudFront trusts for signed photo links.
+        Items:
+          - !Ref SigningPublicKey
+
+  # ---------- Publish for the app ----------
+
+  KeyPairIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/onward/${Environment}/cdn/key-pair-id'
+      Type: String
+      Value: !Ref SigningPublicKey
+      Description: ID of the CloudFront public key. The app puts it in every signed photo link.
+
+Outputs:
+  KeyGroupId:
+    Value: !Ref SigningKeyGroup
+  PublicKeyId:
+    Value: !Ref SigningPublicKey
+  SigningKeySecretArn:
+    Value: !Ref SigningKeySecret
