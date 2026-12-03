@@ -2,7 +2,7 @@
 template-file-path: templates/root.yaml
 parameters:
   Environment: dev
-  TemplatesRevision: '56c820572b8d5a14a77b7fa9fc40aef381557db4'
+  TemplatesRevision: '08c8abbf791cea9fca23631047137ba4028571f4'
   VpcCidr: 10.0.0.0/16
   AppPort: 8080
   DbPort: 5432
